@@ -561,8 +561,8 @@
       </div>
 
       <div class="toggle-row">
-        <span>显示右下角摄像头小窗</span>
-        <input type="checkbox" id="chk-pip" checked />
+        <span>显示右下角摄像头小窗（调试用）</span>
+        <input type="checkbox" id="chk-pip" />
       </div>
 
       <div style="margin-top: 18px; display: flex; gap: 10px; justify-content: flex-end;">
@@ -637,7 +637,7 @@
       musicOn: false,
       quality: savedConfig.quality || 'medium',
       title: savedConfig.title || 'Merry Christmas',
-      showPip: savedConfig.showPip !== false
+      showPip: savedConfig.showPip === true // 默认隐藏摄像头小窗，保持电影级纯净大屏
     };
 
     const QUALITY_COUNTS = { high: 20000, medium: 14000, low: 8000 };
@@ -1879,14 +1879,15 @@
     function dist2D(a, b) { return Math.hypot(a.x - b.x, a.y - b.y); }
 
     function classifyGesture(lm) {
+      // 1) ✊ 握拳 / ✌️ 比耶 / 🖐 张手（适配特斯拉广角暗光舱内镜头，容错率更高）
       const wrist = lm[0];
-      const isExt = (tip, pip) => dist2D(wrist, lm[tip]) > dist2D(wrist, lm[pip]) * 1.1;
+      const isExt = (tip, pip) => dist2D(wrist, lm[tip]) > dist2D(wrist, lm[pip]) * 1.06;
       const idx = isExt(8, 6), mid = isExt(12, 10), ring = isExt(16, 14), pinky = isExt(20, 18);
       const count = (idx ? 1 : 0) + (mid ? 1 : 0) + (ring ? 1 : 0) + (pinky ? 1 : 0);
 
       if (idx && mid && !ring && !pinky) return { mode: 'gift', tag: '✌️ 比耶 · 魔法礼盒' };
       if (count >= 4) return { mode: 'spotlight', tag: '🖐 张手 · 聚光圣诞老人' };
-      if (count === 0) return { mode: 'tree', tag: '✊ 握拳 · 圣诞树' };
+      if (count <= 1) return { mode: 'tree', tag: '✊ 握拳 · 圣诞树' };
       return null;
     }
 
@@ -1935,7 +1936,7 @@
       if (detected) {
         if (detected.mode === state.pendingGesture) state.gestureStableCount++;
         else { state.pendingGesture = detected.mode; state.gestureStableCount = 1; }
-        if (state.gestureStableCount >= 3) setMode(detected.mode, 'gesture');
+        if (state.gestureStableCount >= 2) setMode(detected.mode, 'gesture');
       }
     }
 
@@ -1959,6 +1960,7 @@
       document.getElementById('cam-pip').classList.toggle('hidden', !state.showPip);
 
       if (!handsInstance) {
+        showToast('正在加载手势模型（首次约 5~10 秒）...', 4000);
         let cdnBase = 'https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4.1675469240';
         try {
           const url = await loadScriptWithFallback([
@@ -1967,21 +1969,41 @@
           ]);
           cdnBase = url.substring(0, url.lastIndexOf('/'));
         } catch {
-          showToast('手势模型加载较慢，请稍后重试');
+          showToast('手势模型加载失败，请检查网络后重试', 3500);
           return;
         }
         handsInstance = new window.Hands({ locateFile: file => `${cdnBase}/${file}` });
-        handsInstance.setOptions({ maxNumHands: 1, modelComplexity: state.quality === 'low' ? 0 : 1, minDetectionConfidence: 0.55, minTrackingConfidence: 0.5 });
+        // 使用轻量极速模型(0) + 低阈值(0.32)，专为特斯拉车内暗光/广角摄像头深度优化！
+        handsInstance.setOptions({
+          maxNumHands: 1,
+          modelComplexity: 0,
+          minDetectionConfidence: 0.32,
+          minTrackingConfidence: 0.32
+        });
         handsInstance.onResults(onHandResults);
       }
-      showToast('✊ 圣诞树 · ✌️ 魔法礼盒 · 🖐 聚光圣诞老人 ✨', 2600);
+
+      // 离屏暗光增亮画布：将特斯拉夜间暗光摄像头画面实时提亮增对比度后再送入 AI 识别！
+      const enhanceCanvas = document.createElement('canvas');
+      enhanceCanvas.width = 480;
+      enhanceCanvas.height = 360;
+      const enhanceCtx = enhanceCanvas.getContext('2d');
+      let firstModelReady = false;
 
       async function loop(now) {
         if (!state.cameraOn) return;
         handLoopId = requestAnimationFrame(loop);
-        if (isProcessingFrame || now - lastSendTime < 50 || video.readyState < 2) return;
+        if (isProcessingFrame || now - lastSendTime < 55 || video.readyState < 2) return;
         isProcessingFrame = true; lastSendTime = now;
-        try { await handsInstance.send({ image: video }); } catch {}
+        try {
+          enhanceCtx.filter = 'brightness(1.75) contrast(1.45)';
+          enhanceCtx.drawImage(video, 0, 0, enhanceCanvas.width, enhanceCanvas.height);
+          await handsInstance.send({ image: enhanceCanvas });
+          if (!firstModelReady) {
+            firstModelReady = true;
+            showToast('手势已就绪：✊ 圣诞树 · ✌️ 礼盒 · 🖐 圣诞老人 ✨', 3200);
+          }
+        } catch {}
         isProcessingFrame = false;
       }
       handLoopId = requestAnimationFrame(loop);
